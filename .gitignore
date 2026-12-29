@@ -4,3 +4,5 @@ build/
 dist/
 *.spec
 ip_backup.json
+config.json
+campus_login.pid

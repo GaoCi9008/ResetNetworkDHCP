@@ -7,6 +7,9 @@
           程序同目录的 ip_backup.json
   - 恢复：把备份的静态 IP 配置写回对应网卡
   - 双击运行（不带参数）时显示交互菜单，选择“重置为 DHCP”或“恢复静态 IP”
+  - 联动（可选）：在 config.json 的 campus_login 中配置校园网认证脚本 login.py 后，
+          重置为 DHCP 并获取到 IP 时自动用 pythonw 后台启动它完成校园网认证；
+          恢复静态 IP 时自动停止由本工具启动的该进程
 
 用法：
   ResetNetworkDHCP.exe                 交互菜单（重置 / 恢复 / 查看网卡）
@@ -25,12 +28,15 @@ import ctypes
 import ipaddress
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 
 APP_TITLE = "网卡 DHCP 重置 / 静态 IP 恢复工具"
 BACKUP_FILENAME = "ip_backup.json"
+CONFIG_FILENAME = "config.json"
+CAMPUS_PID_FILENAME = "campus_login.pid"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -311,7 +317,7 @@ def load_backup():
     if not os.path.isfile(path):
         return {"adapters": []}
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
     except (OSError, ValueError):
         print(f"[警告] 备份文件无法解析：{path}")
@@ -523,6 +529,194 @@ def show_ip_summary(names, wait=0):
             print(f"  {name}：{', '.join(ips)}")
 
 
+# ---------------------------------------------------------------- 校园网自动认证联动
+
+def config_path():
+    return os.path.join(app_dir(), CONFIG_FILENAME)
+
+
+def pid_path():
+    return os.path.join(app_dir(), CAMPUS_PID_FILENAME)
+
+
+def load_config():
+    """读取 exe 同目录的 config.json；不存在或解析失败时返回默认配置。"""
+    camp = {"enabled": False, "pythonw": "pythonw", "script": "", "wait_ip_seconds": 15}
+    path = config_path()
+    if not os.path.isfile(path):
+        return {"campus_login": camp}
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        print(f"[警告] 配置文件无法解析，已忽略：{path}")
+        return {"campus_login": camp}
+    if isinstance(data, dict) and isinstance(data.get("campus_login"), dict):
+        camp.update(data["campus_login"])
+    return {"campus_login": camp}
+
+
+def campus_login_enabled(camp):
+    enabled = camp.get("enabled")
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+    return bool(enabled) and bool(str(camp.get("script") or "").strip())
+
+
+def get_wait_seconds(camp):
+    try:
+        return max(0, int(camp.get("wait_ip_seconds", 15)))
+    except (TypeError, ValueError):
+        return 15
+
+
+def query_ipv4_map():
+    """一次性查询所有网卡的 IPv4 地址，返回 {网卡名: [IP...]}；失败返回 None。"""
+    ps = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+        "Select-Object InterfaceAlias,IPAddress | ConvertTo-Json -Compress"
+    )
+    try:
+        r = run_hidden(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
+    except OSError:
+        return None
+    if r.returncode != 0:
+        return None
+    text = r.stdout.decode("utf-8", errors="replace").strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict):
+        data = [data]
+    result = {}
+    for item in data:
+        if isinstance(item, dict):
+            alias = str(item.get("InterfaceAlias") or "")
+            ip = str(item.get("IPAddress") or "")
+            if alias and ip:
+                result.setdefault(alias, []).append(ip)
+    return result
+
+
+def has_valid_ipv4(ips):
+    return any(ip and ip != "0.0.0.0" and not ip.startswith("169.254.") for ip in ips)
+
+
+def wait_for_valid_ipv4(names, timeout):
+    """等待任一网卡拿到有效 IPv4（排除 169.254 临时地址），返回是否拿到。"""
+    deadline = time.time() + max(0, timeout)
+    lowered = {n.lower() for n in names}
+    while True:
+        mapping = query_ipv4_map()
+        if mapping:
+            for alias, ips in mapping.items():
+                if alias.lower() in lowered and has_valid_ipv4(ips):
+                    return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(1)
+
+
+def find_login_processes():
+    """查找正在运行的 login.py 进程（python / pythonw 启动的），返回 [{pid, cmdline}]。"""
+    ps = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "$p = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^pythonw?\\.exe$' "
+        "-and $_.CommandLine -match 'login\\.py' });"
+        "if ($p.Count -gt 0) { $p | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress }"
+    )
+    try:
+        r = run_hidden(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
+    except OSError:
+        return []
+    if r.returncode != 0:
+        return []
+    text = r.stdout.decode("utf-8", errors="replace").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    result = []
+    for item in data:
+        if isinstance(item, dict) and item.get("ProcessId"):
+            result.append({"pid": int(item["ProcessId"]), "cmdline": str(item.get("CommandLine") or "")})
+    return result
+
+
+def start_campus_login(camp):
+    """后台用 pythonw 启动 login.py 完成校园网认证，并记录 PID 以便恢复静态 IP 时停止。"""
+    script = str(camp.get("script") or "").strip()
+    if not script or not os.path.isfile(script):
+        print(f"\n[警告] config.json 中的校园网认证脚本不存在：{script or '(未配置)'}，跳过启动。")
+        return False
+    pythonw = str(camp.get("pythonw") or "pythonw").strip() or "pythonw"
+    resolved = pythonw if os.path.isfile(pythonw) else shutil.which(pythonw)
+    if not resolved:
+        print(f"\n[警告] 找不到 pythonw：{pythonw}，请检查 config.json 中的 pythonw 路径。")
+        return False
+    existing = find_login_processes()
+    if existing:
+        print(f"\n校园网自动认证（login.py）已在运行（PID {existing[0]['pid']}），无需重复启动。")
+        return True
+    try:
+        proc = subprocess.Popen(
+            [resolved, script],
+            cwd=os.path.dirname(os.path.abspath(script)),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            close_fds=True,
+        )
+    except OSError as e:
+        print(f"\n[警告] 启动校园网自动认证失败：{e}")
+        return False
+    try:
+        with open(pid_path(), "w", encoding="utf-8") as f:
+            f.write(str(proc.pid))
+    except OSError:
+        pass
+    print(f"\n已后台启动校园网自动认证（pythonw，PID {proc.pid}）：")
+    print(f"  {resolved} {script}")
+    print("  login.py 会自动检测校园网并登录、掉线重连，离开校园网后自行退出；"
+          "恢复静态 IP 时本工具也会自动停止它。")
+    return True
+
+
+def stop_campus_login():
+    """停止由本工具后台启动的 login.py（PID 记录在 campus_login.pid）；无记录时静默跳过。"""
+    path = pid_path()
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        pid = None
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    if not pid:
+        print("\n校园网认证 PID 记录无效，已清理记录。")
+        return
+    if not any(p["pid"] == pid for p in find_login_processes()):
+        print("\n由本工具启动的校园网认证进程已不在运行，已清理记录。")
+        return
+    r = run_hidden(["taskkill", "/PID", str(pid), "/F"])
+    if r.returncode == 0:
+        print(f"\n已停止由本工具启动的校园网认证进程（PID {pid}）。")
+    else:
+        detail = " ".join((decode(r.stdout) + "\n" + decode(r.stderr)).split())
+        print(f"\n[警告] 停止校园网认证进程失败（PID {pid}）：{detail}")
+
+
 # ---------------------------------------------------------------- 业务操作
 
 def backup_static_configs(selected, dry_run):
@@ -575,11 +769,28 @@ def do_reset(adapters, args):
             else:
                 print("    [跳过] 网卡处于禁用状态，未重启")
 
+    camp = load_config()["campus_login"]
+    camp_on = campus_login_enabled(camp)
+
     if args.dry_run:
         print("\n[dry-run] 以上为将要执行的命令，未做任何修改。")
+        if camp_on:
+            print("[dry-run] 重置成功并获取到 IP 后，将后台启动校园网认证："
+                  f"{camp.get('pythonw')} {camp.get('script')}")
     else:
         print(f"\n完成：成功 {success} 个，失败 {failed} 个。")
-        show_ip_summary([a["name"] for a in selected], wait=2)
+        names = [a["name"] for a in selected]
+        if success > 0 and camp_on:
+            wait_seconds = get_wait_seconds(camp)
+            print(f"\n等待网卡获取 IPv4 地址（最多 {wait_seconds} 秒）...")
+            got_ip = wait_for_valid_ipv4(names, wait_seconds)
+            show_ip_summary(names)
+            if got_ip:
+                start_campus_login(camp)
+            else:
+                print("\n未获取到有效 IPv4 地址，跳过启动校园网自动认证。")
+        else:
+            show_ip_summary(names, wait=2)
 
     return 0 if failed == 0 else 1
 
@@ -676,10 +887,14 @@ def do_restore(adapters, args, interactive=False):
 
     if args.dry_run:
         print("\n[dry-run] 以上为将要执行的命令，未做任何修改。")
+        if os.path.isfile(pid_path()):
+            print("[dry-run] 恢复成功后将停止由本工具后台启动的校园网认证进程")
     else:
         print(f"\n完成：成功 {success} 个，失败 {failed} 个。")
         if restored_names:
             show_ip_summary(restored_names, wait=1)
+        if success > 0:
+            stop_campus_login()
     return 0 if failed == 0 else 1
 
 

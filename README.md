@@ -11,6 +11,7 @@
 - **一键恢复静态 IP**：按备份把静态配置写回对应网卡（GUID 优先、网卡名其次匹配，网卡改名也能找回）
 - **交互菜单**：双击运行，直接选「重置」还是「恢复」
 - **自动提权**：exe 内嵌管理员权限清单，双击弹 UAC，无需手动右键
+- **校园网认证联动（可选）**：在 `config.json` 中配置校园网认证脚本（如 `login.py`）后，重置为 DHCP 拿到有效 IP 会自动用 `pythonw` 后台启动它完成 Portal 认证，恢复静态 IP 时自动停止该进程
 - **单文件 exe**：不依赖 Python 环境，Windows 10 / 11 开箱即用
 
 ## 下载使用
@@ -67,6 +68,34 @@
 - 只有当前存在静态配置（静态 IP 或静态 DNS）的网卡才会被备份；已是 DHCP 的网卡不写入，也不会覆盖它之前的备份
 - 每张网卡只保留最近一次的静态配置（按 GUID / 网卡名覆盖旧记录）
 - 恢复时网卡改名了会按接口 GUID 匹配；网卡处于禁用状态时会跳过并提示
+
+## 校园网自动认证联动（可选）
+
+如果校园网需要 Portal 登录（比如你有自己的 `login.py` 自动认证脚本），可以在 exe 同目录放一个 `config.json`（参考仓库里的 `config.json.example`）：
+
+```json
+{
+  "campus_login": {
+    "enabled": true,
+    "pythonw": "D:\\Python314\\pythonw.exe",
+    "script": "D:\\code\\SCITC-CMCC\\开机自动认证\\login.py",
+    "wait_ip_seconds": 15
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `enabled` | 是否启用联动 |
+| `pythonw` | 无窗口 Python 解释器路径（只写 `pythonw` 则从 PATH 查找） |
+| `script` | 自动认证脚本路径；脚本自己负责探测校园网、登录、断网重连、离开后退出 |
+| `wait_ip_seconds` | 重置为 DHCP 后等待网卡拿到有效 IPv4（排除 169.254.x.x）的最长秒数 |
+
+联动行为：
+
+- 菜单选 `1` / `--reset`：重置成功并拿到有效 IP 后，用 `pythonw` 后台隐藏启动 `script`，不阻塞窗口；若检测到同类脚本已在运行则不会重复启动
+- 菜单选 `2` / `--restore`：恢复静态 IP 成功后，自动结束之前由本工具后台启动的该进程（PID 记录在 `campus_login.pid`）
+- `config.json` 不存在或 `enabled=false` 时不做任何联动
 
 ## 工作原理
 
