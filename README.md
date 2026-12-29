@@ -71,7 +71,7 @@
 
 ## 校园网自动认证联动（可选）
 
-如果校园网需要 Portal 登录（比如你有自己的 `login.py` 自动认证脚本），可以在 exe 同目录放一个 `config.json`（参考仓库里的 `config.json.example`）：
+如果校园网需要 Portal 登录（比如你有自己的 `login.py` 自动认证脚本），可以在 exe 同目录放一个 `config.json`（参考仓库里的 `config.json.example`）。配套的登录脚本见 [SCITC-CMCC](https://github.com/GaoCi9008/SCITC-CMCC)（四川信息职业技术学院 · 中国移动校园网自动登录脚本），示例配置中的 `script` 即指向它的 `login.py`：
 
 ```json
 {
