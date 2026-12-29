@@ -1,0 +1,112 @@
+# ResetNetworkDHCP
+
+一键在「静态 IP」和「DHCP（自动获取）」之间切换的 Windows 小工具：重置前自动备份当前静态 IP，需要时一键恢复，不用再反复打开「网络适配器属性」手动填写。
+
+> **灵感来源**：做网络项目时经常要手动给网卡配置静态 IP；项目做完回寝室，又得改回 DHCP 才能连上校园网；第二天到工作室，又要把那套静态 IP 手动设回去……每次都要翻好几层设置窗口、敲一长串 `netsh` 命令，干脆写了这个小工具。
+
+## 功能
+
+- **一键重置为 DHCP**：把网卡恢复成自动获取 IP / DNS（IPv4 地址、IPv4 DNS、IPv6 DNS、IPv6 自动配置）
+- **自动备份静态配置**：重置前自动把网卡的静态 IP、子网掩码、网关、DNS 写入程序同目录的 `ip_backup.json`
+- **一键恢复静态 IP**：按备份把静态配置写回对应网卡（GUID 优先、网卡名其次匹配，网卡改名也能找回）
+- **交互菜单**：双击运行，直接选「重置」还是「恢复」
+- **自动提权**：exe 内嵌管理员权限清单，双击弹 UAC，无需手动右键
+- **单文件 exe**：不依赖 Python 环境，Windows 10 / 11 开箱即用
+
+## 下载使用
+
+直接下载仓库里的 `ResetNetworkDHCP.exe`，放到任意目录，双击运行即可。
+
+首次运行会弹出 UAC 授权窗口，点「是」。备份文件 `ip_backup.json` 会生成在 exe 同目录，请不要删除——恢复静态 IP 全靠它。
+
+### 交互菜单（双击运行）
+
+```
+==================================================
+  网卡 DHCP 重置 / 静态 IP 恢复工具
+==================================================
+
+请选择操作：
+  [1] 重置网卡为 DHCP（自动获取 IP / DNS，重置前自动备份当前静态配置）
+  [2] 恢复备份的静态 IP 配置
+  [3] 查看当前网卡及 IP 配置
+  [0] 退出
+```
+
+推荐流程：
+
+1. 到工作室，手动设好要用的静态 IP
+2. 准备回寝室：双击 exe → 选 `1`，程序自动备份静态 IP 后把网卡改成 DHCP，连上校园网
+3. 第二天到工作室：双击 exe → 选 `2`，自动恢复早上那套静态 IP
+
+### 命令行参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--reset` | 直接重置所有物理网卡为 DHCP（重置前自动备份静态配置） |
+| `--restore` | 恢复备份文件中的静态 IP 配置（默认全部，可配合 `--name`） |
+| `--all` | 重置时包含虚拟网卡（默认只处理物理网卡） |
+| `--name "WLAN"` | 只处理指定网卡，可重复使用（重置 / 恢复都可用） |
+| `--list` | 列出所有网卡及当前 IP / DNS 配置 |
+| `--dry-run` | 只打印将要执行的 netsh 命令，不做任何修改 |
+| `--restart` | 重置后禁用再启用网卡，使其立即生效（远程连接时慎用，会短暂断网） |
+| `--no-pause` | 结束后不等待按键 |
+
+示例：
+
+```powershell
+.\ResetNetworkDHCP.exe --list
+.\ResetNetworkDHCP.exe --reset --name "以太网"
+.\ResetNetworkDHCP.exe --restore --dry-run
+```
+
+## 备份文件说明
+
+备份保存在 exe 同目录的 `ip_backup.json`：
+
+- 只有当前存在静态配置（静态 IP 或静态 DNS）的网卡才会被备份；已是 DHCP 的网卡不写入，也不会覆盖它之前的备份
+- 每张网卡只保留最近一次的静态配置（按 GUID / 网卡名覆盖旧记录）
+- 恢复时网卡改名了会按接口 GUID 匹配；网卡处于禁用状态时会跳过并提示
+
+## 工作原理
+
+重置为 DHCP（每张网卡）：
+
+```bat
+netsh interface ipv4 set address name="<网卡>" source=dhcp
+netsh interface ipv4 set dnsservers name="<网卡>" source=dhcp
+netsh interface ipv6 set dnsservers name="<网卡>" source=dhcp
+netsh interface ipv6 set interface name="<网卡>" routerdiscovery=enabled
+```
+
+恢复静态 IP（按备份）：
+
+```bat
+netsh interface ipv4 set address name="<网卡>" source=static address=<IP> mask=<掩码> gateway=<网关>
+netsh interface ipv4 set dnsservers name="<网卡>" source=static address=<主DNS> register=primary validate=no
+netsh interface ipv4 add dnsservers name="<网卡>" address=<备用DNS> index=2 validate=no
+```
+
+网卡列表和当前配置通过 PowerShell（`Get-NetAdapter` 等）读取；静态 DNS 从注册表 `Tcpip\Parameters\Interfaces\<GUID>\NameServer` 判断。
+
+## 从源码构建
+
+需要 Python 3.8+（开发环境为 Python 3.14）和 PyInstaller：
+
+```powershell
+pip install pyinstaller
+pyinstaller --onefile --console --uac-admin --name ResetNetworkDHCP reset_dhcp.py
+```
+
+生成的 exe 在 `dist/` 目录下。
+
+## 已知限制
+
+- 仅支持 Windows 10 / 11
+- 静态 / 自动切换只针对 IPv4；IPv6 部分只做「恢复为自动获取」
+- 恢复静态 IP 时只恢复主 IP（一张网卡配置多个静态 IP 的情况不保留）
+- 备份文件与 exe 同目录，移动 exe 时记得带上 `ip_backup.json`
+
+## License
+
+[MIT](LICENSE)
