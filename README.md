@@ -136,6 +136,12 @@ pyinstaller --onefile --console --uac-admin --name ResetNetworkDHCP reset_dhcp.p
 - 恢复静态 IP 时只恢复主 IP（一张网卡配置多个静态 IP 的情况不保留）
 - 备份文件与 exe 同目录，移动 exe 时记得带上 `ip_backup.json`
 
+## 免责声明
+
+本脚本仅供学习与交流使用，请遵守学校网络管理规定。  
+使用本脚本造成的任何后果（包括但不限于账号被封、网络中断等）由使用者自行承担。  
+请勿将本脚本用于商业用途或非法目的。
+
 ## License
 
 [MIT](LICENSE)
