@@ -16,7 +16,7 @@
 
 ## 下载使用
 
-直接下载仓库里的 `ResetNetworkDHCP.exe`，放到任意目录，双击运行即可。
+到 [Releases](https://github.com/GaoCi9008/ResetNetworkDHCP/releases/latest) 页面下载最新版 `ResetNetworkDHCP.exe`，放到任意目录，双击运行即可（exe 以 Release 附件发布，仓库里只保留源码）。
 
 首次运行会弹出 UAC 授权窗口，点「是」。备份文件 `ip_backup.json` 会生成在 exe 同目录，请不要删除——恢复静态 IP 全靠它。
 

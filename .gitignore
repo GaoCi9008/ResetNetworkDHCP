@@ -6,3 +6,4 @@ dist/
 ip_backup.json
 config.json
 campus_login.pid
+/ResetNetworkDHCP.exe
