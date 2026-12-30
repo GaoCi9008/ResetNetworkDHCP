@@ -20,6 +20,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <wchar.h>
 #include <ctype.h>
 #include <iphlpapi.h>
@@ -1745,8 +1746,8 @@ static int do_reset(AdapterList *list, int use_all, const wchar_t **names, int n
             int got = wait_valid_ip(NULL, 0, cfg.wait_ip_seconds);
             show_ip_summary(selected, sel_count, 0);
             if (got) {
-                if (spawn_campus_login(&cfg))
-                    show_campus_status(&cfg);
+                spawn_campus_login(&cfg);
+                show_campus_status(&cfg);
             } else if (cfg.watch_minutes > 0) {
                 printf("\n暂未获取到有效 IPv4 地址（网卡可能还没连上网），转入后台等待 ...\n");
                 spawn_watcher(cfg.watch_minutes * 60);
@@ -2005,18 +2006,60 @@ static int parse_args(int argc, wchar_t **argv, Args *a) {
     return 1;
 }
 
+/* 当前进程是否管理员 */
+static int is_admin(void) {
+    BOOL admin = FALSE;
+    SID_IDENTIFIER_AUTHORITY nt = {SECURITY_NT_AUTHORITY};
+    PSID grp = NULL;
+    if (AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                 DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &grp)) {
+        if (!CheckTokenMembership(NULL, grp, &admin)) admin = FALSE;
+        FreeSid(grp);
+    }
+    return admin ? 1 : 0;
+}
+
+/* 以管理员身份重新启动自身（弹 UAC），原参数原样传递 */
+static int relaunch_as_admin(const wchar_t *self) {
+    const wchar_t *cmdline = GetCommandLineW();
+    const wchar_t *params = cmdline;
+    if (*params == L'"') {
+        const wchar_t *end = wcschr(params + 1, L'"');
+        if (end) params = end + 1;
+    } else {
+        const wchar_t *sp = wcschr(params, L' ');
+        if (sp) params = sp;
+    }
+    while (*params == L' ' || *params == L'\t') params++;
+    SHELLEXECUTEINFOW sei;
+    memset(&sei, 0, sizeof(sei));
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = self;
+    sei.lpParameters = *params ? params : NULL;
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) return 0; /* 用户取消 UAC 或失败 */
+    if (sei.hProcess) CloseHandle(sei.hProcess);
+    return 1;
+}
+
 int wmain(int argc, wchar_t **argv) {
     SetConsoleOutputCP(65001);
     SetConsoleCP(65001);
     SetConsoleTitleW(APP_TITLE);
 
-    wchar_t mod[MAX_PATH];
-    GetModuleFileNameW(NULL, mod, MAX_PATH);
-    wchar_t *slash = wcsrchr(mod, L'\\');
-    if (slash) *slash = 0;
-    char *dir = w2u(mod);
-    _snprintf(g_appdir, sizeof(g_appdir), "%s", dir);
-    free(dir);
+    wchar_t exe_path[MAX_PATH];
+    GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    {
+        wchar_t dirw[MAX_PATH];
+        wcscpy(dirw, exe_path);
+        wchar_t *slash = wcsrchr(dirw, L'\\');
+        if (slash) *slash = 0;
+        char *dir = w2u(dirw);
+        _snprintf(g_appdir, sizeof(g_appdir), "%s", dir);
+        free(dir);
+    }
 
     Args args;
     if (!parse_args(argc, argv, &args)) return 1;
@@ -2027,6 +2070,24 @@ int wmain(int argc, wchar_t **argv) {
 
     if (args.has_watch)
         return watch_mode(args.watch_seconds);
+
+    /* 除 --list 外都需要管理员权限：非管理员则自动弹 UAC 提权重启（兜底） */
+#ifndef TEST_NO_ADMIN
+    if (!args.list && !is_admin()) {
+        int launched = relaunch_as_admin(exe_path);
+        free(args.names);
+        if (launched) return 0;
+        printf("[提示] 需要管理员权限才能修改网卡配置：请在 UAC 弹窗中点“是”，"
+               "或右键选择“以管理员身份运行”。\n");
+        if (!args.no_pause) {
+            printf("\n按回车键退出 ...\n");
+            fflush(stdout);
+            char line[16];
+            fgets(line, sizeof(line), stdin);
+        }
+        return 1;
+    }
+#endif
 
     AdapterList list;
     enum_adapters(&list);

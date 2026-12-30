@@ -18,7 +18,7 @@
 
 到 [Releases](https://github.com/GaoCi9008/ResetNetworkDHCP/releases/latest) 页面下载最新版 `ResetNetworkDHCP.exe`，放到任意目录，双击运行即可。
 
-- 首次运行会弹 UAC 授权窗口，点「是」
+- 首次运行会弹 UAC 授权窗口，点「是」（重置需要管理员权限；没点「是」或被拦截会导致 netsh 失败，联动也不会触发）
 - 若浏览器下载的 exe 被 SmartScreen 拦截（"Windows 已保护你的电脑"），点「更多信息」→「仍要运行」即可；这是未签名小工具的常见提示
 - 备份文件 `ip_backup.json` 会生成在 exe 同目录，请不要删除——恢复静态 IP 全靠它
 
@@ -89,7 +89,8 @@
 
 联动行为：
 
-- 菜单选 `1` / `--reset`：重置成功并拿到有效 IP 后，用 `pythonw` 后台隐藏启动 `script`，然后**显示登录状态（成功 / 失败 / 运行中）和最近 15 行日志，展示 5 秒**；若检测到同类脚本已在运行则不会重复启动；若 `script` 启动后立即退出（不在校园网环境或被安全软件拦截），会明确提示
+- 菜单选 `1` / `--reset`：重置成功并拿到有效 IP 后，用 `pythonw` 后台隐藏启动 `script`，然后**显示登录状态（成功 / 失败 / 运行中）和最近 15 行日志，展示 5 秒**；无论脚本启动成功、立即退出还是已在运行都会显示（脚本启动后立即退出通常是不在校园网环境或被安全软件拦截）；若检测到同类脚本已在运行则不会重复启动
+- 非管理员运行时会自动弹 UAC 提权重启自己（exe 内嵌 `requireAdministrator` 清单，程序内另有自提权兜底）
 - 重置后 `wait_ip_seconds` 内网卡还没拿到 IP：自动转入后台等待模式，网卡一拿到有效 IP 就启动 `script`，最多等待 `watch_minutes` 分钟
 - 菜单选 `2` / `--restore`：恢复静态 IP 成功后，自动结束之前由本工具后台启动的 `script` 进程和后台等待进程（PID 记录在 `campus_login.pid` / `campus_watch.pid`）
 - `config.json` 不存在或 `enabled=false` 时不做任何联动
@@ -130,10 +131,13 @@ netsh interface ipv4 add dnsservers name="<网卡>" address=<备用DNS> index=2 
 ```powershell
 windres manifest.rc -O coff -o manifest.o
 gcc -O2 -s -static -municode -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601 ^
-    reset_dhcp.c manifest.o -o ResetNetworkDHCP.exe -liphlpapi -ladvapi32
+    reset_dhcp.c manifest.o -o ResetNetworkDHCP.exe -liphlpapi -ladvapi32 -lshell32
 ```
 
-生成的 `ResetNetworkDHCP.exe` 即为带管理员清单的单文件成品。
+生成的 `ResetNetworkDHCP.exe` 即为带管理员清单的单文件成品。两点注意：
+
+- `manifest.rc` 里资源类型必须写数字 `24`（`1 24 "app.manifest"`），写 `RT_MANIFEST` 不会被 Windows 识别，不会触发 UAC
+- 部分 MinGW 发行版（如 winlibs）自带 `x86_64-w64-mingw32\lib\default-manifest.o`（默认 `asInvoker` 清单），链接时会顶掉自定义清单导致不弹 UAC；构建前先把它移走或改名
 
 ## 已知限制
 
@@ -144,6 +148,7 @@ gcc -O2 -s -static -municode -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601 ^
 
 ## 版本历史
 
+- v2.0.1：修复 UAC 清单被 MinGW 默认 `asInvoker` 清单覆盖导致未提权（netsh 失败、联动不触发）；新增非管理员自提权兜底；联动后无论启动成功与否都显示登录状态与日志
 - v2.0.0：改用 C 重写（此前为 Python + PyInstaller），启动秒开、体积从 9.4MB 降至 62KB；新增联动时显示登录状态与日志（5 秒）
 - v1.0.1：修复重置后未拿到 IP 时联动不触发的问题，新增后台等待模式
 - v1.0.0：首个版本（Python）
