@@ -8,8 +8,9 @@
   - 恢复：把备份的静态 IP 配置写回对应网卡
   - 双击运行（不带参数）时显示交互菜单，选择“重置为 DHCP”或“恢复静态 IP”
   - 联动（可选）：在 config.json 的 campus_login 中配置校园网认证脚本 login.py 后，
-          重置为 DHCP 并获取到 IP 时自动用 pythonw 后台启动它完成校园网认证；
-          恢复静态 IP 时自动停止由本工具启动的该进程
+          重置为 DHCP 拿到有效 IP 时自动用 pythonw 后台启动它完成校园网认证；
+          等待超时仍未拿到 IP 时转入后台等待（--campus-watch 模式），
+          拿到 IP 后自动启动；恢复静态 IP 时自动停止由本工具启动的这些进程
 
 用法：
   ResetNetworkDHCP.exe                 交互菜单（重置 / 恢复 / 查看网卡）
@@ -37,6 +38,7 @@ APP_TITLE = "网卡 DHCP 重置 / 静态 IP 恢复工具"
 BACKUP_FILENAME = "ip_backup.json"
 CONFIG_FILENAME = "config.json"
 CAMPUS_PID_FILENAME = "campus_login.pid"
+CAMPUS_WATCH_PID_FILENAME = "campus_watch.pid"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -539,9 +541,14 @@ def pid_path():
     return os.path.join(app_dir(), CAMPUS_PID_FILENAME)
 
 
+def watch_pid_path():
+    return os.path.join(app_dir(), CAMPUS_WATCH_PID_FILENAME)
+
+
 def load_config():
     """读取 exe 同目录的 config.json；不存在或解析失败时返回默认配置。"""
-    camp = {"enabled": False, "pythonw": "pythonw", "script": "", "wait_ip_seconds": 15}
+    camp = {"enabled": False, "pythonw": "pythonw", "script": "",
+            "wait_ip_seconds": 15, "watch_minutes": 10}
     path = config_path()
     if not os.path.isfile(path):
         return {"campus_login": camp}
@@ -568,6 +575,14 @@ def get_wait_seconds(camp):
         return max(0, int(camp.get("wait_ip_seconds", 15)))
     except (TypeError, ValueError):
         return 15
+
+
+def get_watch_seconds(camp):
+    """后台等待模式下最长等待的秒数（watch_minutes 分钟，0 表示不启用后台等待）。"""
+    try:
+        return max(0, int(float(camp.get("watch_minutes", 10)) * 60))
+    except (TypeError, ValueError):
+        return 600
 
 
 def query_ipv4_map():
@@ -682,6 +697,16 @@ def start_campus_login(camp):
             f.write(str(proc.pid))
     except OSError:
         pass
+    time.sleep(2)
+    if proc.poll() is not None:
+        # 启动后立即退出：通常是不在校园网环境（认证服务器不可达）
+        try:
+            os.remove(pid_path())
+        except OSError:
+            pass
+        print(f"\n校园网自动认证脚本已启动（PID {proc.pid}）但随即退出，当前可能不在校园网环境。")
+        print("  可查看日志：" + os.path.join(os.path.dirname(os.path.abspath(script)), "campus_login.log"))
+        return False
     print(f"\n已后台启动校园网自动认证（pythonw，PID {proc.pid}）：")
     print(f"  {resolved} {script}")
     print("  login.py 会自动检测校园网并登录、掉线重连，离开校园网后自行退出；"
@@ -715,6 +740,105 @@ def stop_campus_login():
     else:
         detail = " ".join((decode(r.stdout) + "\n" + decode(r.stderr)).split())
         print(f"\n[警告] 停止校园网认证进程失败（PID {pid}）：{detail}")
+
+
+def find_campus_watchers():
+    """查找正在运行的后台等待进程（--campus-watch 模式），返回 [{pid, cmdline}]。"""
+    ps = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "$p = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--campus-watch' "
+        "-and $_.Name -match '^(ResetNetworkDHCP(\\.exe)?|pythonw?\\.exe)$' });"
+        "if ($p.Count -gt 0) { $p | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress }"
+    )
+    try:
+        r = run_hidden(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
+    except OSError:
+        return []
+    if r.returncode != 0:
+        return []
+    text = r.stdout.decode("utf-8", errors="replace").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    result = []
+    for item in data:
+        if isinstance(item, dict) and item.get("ProcessId"):
+            result.append({"pid": int(item["ProcessId"]), "cmdline": str(item.get("CommandLine") or "")})
+    return result
+
+
+def spawn_campus_watcher(seconds, quiet=False):
+    """后台隐藏启动自身的 --campus-watch 模式：等物理网卡拿到有效 IP 后自动启动 login.py。"""
+    stop_campus_watcher(quiet=True)
+    try:
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--campus-watch", str(int(seconds))]
+        else:
+            cmd = [sys.executable, os.path.abspath(sys.argv[0]), "--campus-watch", str(int(seconds))]
+        flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                 | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=flags, close_fds=True,
+        )
+    except OSError as e:
+        if not quiet:
+            print(f"[警告] 启动后台等待进程失败：{e}")
+        return False
+    try:
+        with open(watch_pid_path(), "w", encoding="utf-8") as f:
+            f.write(str(proc.pid))
+    except OSError:
+        pass
+    if not quiet:
+        minutes = max(1, int(seconds // 60))
+        print(f"已转入后台等待（PID {proc.pid}，最多 {minutes} 分钟）：网卡拿到有效 IP 后会"
+              "自动启动校园网认证，无需再次操作。")
+    return True
+
+
+def stop_campus_watcher(quiet=False):
+    """停止由本工具启动的后台等待进程；无进程时静默跳过。"""
+    path = watch_pid_path()
+    if os.path.isfile(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    watchers = find_campus_watchers()
+    if not watchers:
+        return
+    for p in watchers:
+        run_hidden(["taskkill", "/PID", str(p["pid"]), "/T", "/F"])
+    if not quiet:
+        if find_campus_watchers():
+            print("[警告] 后台等待进程未能全部停止，请手动结束 ResetNetworkDHCP.exe。")
+        else:
+            print("已停止后台等待进程。")
+
+
+def watch_campus_login(seconds):
+    """内部模式（--campus-watch）：轮询等待物理网卡拿到有效 IPv4 后启动 login.py。"""
+    deadline = time.time() + max(1, int(seconds))
+    while time.time() < deadline:
+        camp = load_config()["campus_login"]
+        if not campus_login_enabled(camp):
+            return 1
+        for a in get_adapters():
+            if not a.get("hardware") or not is_usable(a):
+                continue
+            cfg = a.get("cfg") or {}
+            if has_valid_ipv4([str(cfg.get("ip") or "")]):
+                start_campus_login(camp)
+                return 0
+        time.sleep(2)
+    return 1
 
 
 # ---------------------------------------------------------------- 业务操作
@@ -777,6 +901,9 @@ def do_reset(adapters, args):
         if camp_on:
             print("[dry-run] 重置成功并获取到 IP 后，将后台启动校园网认证："
                   f"{camp.get('pythonw')} {camp.get('script')}")
+            if get_watch_seconds(camp) > 0:
+                print(f"[dry-run] 若 {get_wait_seconds(camp)} 秒内未拿到 IP，将转入后台等待"
+                      f"（最多 {max(1, get_watch_seconds(camp) // 60)} 分钟）拿到 IP 后再启动")
     else:
         print(f"\n完成：成功 {success} 个，失败 {failed} 个。")
         names = [a["name"] for a in selected]
@@ -788,7 +915,13 @@ def do_reset(adapters, args):
             if got_ip:
                 start_campus_login(camp)
             else:
-                print("\n未获取到有效 IPv4 地址，跳过启动校园网自动认证。")
+                watch_seconds = get_watch_seconds(camp)
+                if watch_seconds > 0:
+                    print("\n暂未获取到有效 IPv4 地址（网卡可能还没连上网），转入后台等待 ...")
+                    spawn_campus_watcher(watch_seconds)
+                else:
+                    print("\n未获取到有效 IPv4 地址，跳过启动校园网自动认证。"
+                          "请连上网络（插网线 / 连校园网 WiFi）后重新运行本工具或手动运行 login.py。")
         else:
             show_ip_summary(names, wait=2)
 
@@ -889,12 +1022,15 @@ def do_restore(adapters, args, interactive=False):
         print("\n[dry-run] 以上为将要执行的命令，未做任何修改。")
         if os.path.isfile(pid_path()):
             print("[dry-run] 恢复成功后将停止由本工具后台启动的校园网认证进程")
+        if os.path.isfile(watch_pid_path()):
+            print("[dry-run] 恢复成功后将停止后台等待进程")
     else:
         print(f"\n完成：成功 {success} 个，失败 {failed} 个。")
         if restored_names:
             show_ip_summary(restored_names, wait=1)
         if success > 0:
             stop_campus_login()
+            stop_campus_watcher()
     return 0 if failed == 0 else 1
 
 
@@ -965,6 +1101,7 @@ def build_parser():
     parser.add_argument("--restart", action="store_true",
                         help="重置完成后重启网卡使其立即生效（远程连接时慎用，会短暂断网）")
     parser.add_argument("--no-pause", action="store_true", help="结束后不等待按键")
+    parser.add_argument("--campus-watch", type=int, default=None, metavar="秒", help=argparse.SUPPRESS)
     return parser
 
 
@@ -980,6 +1117,9 @@ def finish(args, raw_argv):
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(raw_argv)
+    if args.campus_watch is not None:
+        ensure_utf8_stdout()
+        return watch_campus_login(args.campus_watch)
     set_console_title()
     ensure_utf8_stdout()
     print("=" * 50)

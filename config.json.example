@@ -3,6 +3,7 @@
     "enabled": false,
     "pythonw": "pythonw",
     "script": "D:\\path\\to\\login.py",
-    "wait_ip_seconds": 15
+    "wait_ip_seconds": 15,
+    "watch_minutes": 10
   }
 }

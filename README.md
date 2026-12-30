@@ -79,7 +79,8 @@
     "enabled": true,
     "pythonw": "D:\\Python314\\pythonw.exe",
     "script": "D:\\code\\SCITC-CMCC\\开机自动认证\\login.py",
-    "wait_ip_seconds": 15
+    "wait_ip_seconds": 15,
+    "watch_minutes": 10
   }
 }
 ```
@@ -89,12 +90,14 @@
 | `enabled` | 是否启用联动 |
 | `pythonw` | 无窗口 Python 解释器路径（只写 `pythonw` 则从 PATH 查找） |
 | `script` | 自动认证脚本路径；脚本自己负责探测校园网、登录、断网重连、离开后退出 |
-| `wait_ip_seconds` | 重置为 DHCP 后等待网卡拿到有效 IPv4（排除 169.254.x.x）的最长秒数 |
+| `wait_ip_seconds` | 重置为 DHCP 后同步等待网卡拿到有效 IPv4（排除 169.254.x.x）的秒数 |
+| `watch_minutes` | 若 `wait_ip_seconds` 内还没拿到 IP（网线没插 / WiFi 没连上），转入后台等待的最长分钟数；拿到 IP 后自动启动 `script`；填 `0` 关闭后台等待 |
 
 联动行为：
 
-- 菜单选 `1` / `--reset`：重置成功并拿到有效 IP 后，用 `pythonw` 后台隐藏启动 `script`，不阻塞窗口；若检测到同类脚本已在运行则不会重复启动
-- 菜单选 `2` / `--restore`：恢复静态 IP 成功后，自动结束之前由本工具后台启动的该进程（PID 记录在 `campus_login.pid`）
+- 菜单选 `1` / `--reset`：重置成功并拿到有效 IP 后，用 `pythonw` 后台隐藏启动 `script`，不阻塞窗口；若检测到同类脚本已在运行则不会重复启动；若 `script` 启动后立即退出（不在校园网环境），会提示并给出日志位置
+- 重置后 `wait_ip_seconds` 内网卡还没拿到 IP（例如连着网线还没插 / WiFi 还没连上校园网）：自动转入后台等待模式，网卡一拿到有效 IP 就启动 `script`，最多等待 `watch_minutes` 分钟，期间无需再次操作
+- 菜单选 `2` / `--restore`：恢复静态 IP 成功后，自动结束之前由本工具后台启动的 `script` 进程和后台等待进程（PID 记录在 `campus_login.pid` / `campus_watch.pid`）
 - `config.json` 不存在或 `enabled=false` 时不做任何联动
 
 ## 工作原理
@@ -135,12 +138,6 @@ pyinstaller --onefile --console --uac-admin --name ResetNetworkDHCP reset_dhcp.p
 - 静态 / 自动切换只针对 IPv4；IPv6 部分只做「恢复为自动获取」
 - 恢复静态 IP 时只恢复主 IP（一张网卡配置多个静态 IP 的情况不保留）
 - 备份文件与 exe 同目录，移动 exe 时记得带上 `ip_backup.json`
-
-## 免责声明
-
-本脚本仅供学习与交流使用，请遵守学校网络管理规定。  
-使用本脚本造成的任何后果（包括但不限于账号被封、网络中断等）由使用者自行承担。  
-请勿将本脚本用于商业用途或非法目的。
 
 ## License
 
