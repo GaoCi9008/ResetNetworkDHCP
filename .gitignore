@@ -1,9 +1,7 @@
-__pycache__/
-*.pyc
 build/
-dist/
-*.spec
+*.o
+*.exe
 ip_backup.json
 config.json
 campus_login.pid
-/ResetNetworkDHCP.exe
+campus_watch.pid
